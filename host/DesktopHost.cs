@@ -216,6 +216,7 @@ static class Settings
     static readonly string FilePath = Path.Combine(Log.DataDir, "settings.json");
     public static string Theme = "beach";
     public static string Lang = "auto";                // 界面语言："auto"（跟随系统）或 I18n.Supported 里的一种
+    public static bool AvoidDesktopWidgets = true;     // 自动识别桌面整理格子与小组件，让动态壁纸避开
     public static Dictionary<string, Dictionary<string, object>> Params = new Dictionary<string, Dictionary<string, object>>();
 
     public static void Load()
@@ -228,6 +229,7 @@ static class Settings
             object v;
             if (root.TryGetValue("theme", out v) && v is string) Theme = (string)v;
             if (root.TryGetValue("lang", out v) && v is string) Lang = (string)v;
+            if (root.TryGetValue("avoidDesktopWidgets", out v) && v is bool) AvoidDesktopWidgets = (bool)v;
             if (root.TryGetValue("params", out v) && v is Dictionary<string, object>)
                 foreach (var kv in (Dictionary<string, object>)v)
                 {
@@ -244,7 +246,7 @@ static class Settings
         try
         {
             Directory.CreateDirectory(Log.DataDir);
-            File.WriteAllText(FilePath, Json.Stringify(Json.Obj("version", 1, "theme", Theme, "lang", Lang, "params", Params)), new UTF8Encoding(false));
+            File.WriteAllText(FilePath, Json.Stringify(Json.Obj("version", 1, "theme", Theme, "lang", Lang, "avoidDesktopWidgets", AvoidDesktopWidgets, "params", Params)), new UTF8Encoding(false));
         }
         catch (Exception ex) { Log.Write("保存设置失败：" + ex.Message); }
     }
@@ -476,6 +478,7 @@ class HostContext : ApplicationContext
                 Rectangle scr = Screen.PrimaryScreen.Bounds;
                 settingsWin.Post(Json.Stringify(Json.Obj("t", "init", "theme", Settings.Theme, "params", Settings.Params,
                     "screen", Json.Obj("w", scr.Width, "h", scr.Height), "autostart", IsAutoStart(),
+                    "avoidDesktopWidgets", Settings.AvoidDesktopWidgets,
                     "autostartWarn", autoStartSw != null, "autostartSw", autoStartSw ?? "",
                     "lang", Settings.Lang, "langEff", I18n.Code, "langSys", I18n.Sys)));
                 if (updateVersion != null) PostUpdateState();
@@ -556,6 +559,20 @@ class HostContext : ApplicationContext
                 SetAutoStart(m["v"] is bool && (bool)m["v"]);
                 settingsWin.Post(Json.Stringify(Json.Obj("t", "autostart", "v", IsAutoStart())));
                 break;
+            case "avoidDesktopWidgets":
+            {
+                object av;
+                bool enabled = m.TryGetValue("v", out av) && av is bool && (bool)av;
+                if (Settings.AvoidDesktopWidgets != enabled)
+                {
+                    Settings.AvoidDesktopWidgets = enabled;
+                    SaveSoon();
+                    Log.Write("避让桌面整理与小组件：enabled=" + enabled);
+                    if (form != null) form.RefreshIconsNow();
+                }
+                settingsWin.Post(Json.Stringify(Json.Obj("t", "avoidDesktopWidgets", "v", Settings.AvoidDesktopWidgets)));
+                break;
+            }
         }
     }
 
@@ -1032,6 +1049,7 @@ class WallpaperForm : Form
     }
 
     public void SetManualPause(bool v) { manualPause = v; PollForeground(); }
+    public void RefreshIconsNow() { PollIcons(); }
 
     // ---- 一键分享：请页面画一张打好马赛克的桌面图（页面不截屏，只用图标的位置） ----
     Action<string, string, string> snapshotDone;           // (缩略图, 整张 PNG, 出错信息)
@@ -1327,6 +1345,25 @@ class WallpaperForm : Form
         if (web.CoreWebView2 == null) return;
         bool visible;
         List<Native.RECT> rects = reader.Read(out visible);
+        int organizerBoxes = 0;
+        if (Settings.AvoidDesktopWidgets)
+        {
+            if (rects == null) rects = new List<Native.RECT>();
+            if (rects.Count == 0)
+            {
+                // 酷呆桌面接管原生 FolderView 后，桌面游离图标可能放在标题为 "Coodesker" 的 SysListView32 中
+                IntPtr coodeskerLv = DesktopOrganizerSupport.FindCoodeskerIconListView();
+                if (coodeskerLv != IntPtr.Zero)
+                {
+                    List<Native.RECT> loose = reader.ReadExternalListView(coodeskerLv, screen);
+                    if (loose != null && loose.Count > 0) rects = loose;
+                }
+            }
+            List<Native.RECT> boxes = DesktopOrganizerSupport.ReadOrganizerRects(screen);
+            organizerBoxes = boxes.Count;
+            if (organizerBoxes > 0 || rects.Count > 0) visible = true;
+            rects = DesktopOrganizerSupport.MergeIconsAndBoxes(rects, boxes, screen);
+        }
         if (rects == null) return;
         var sb = new StringBuilder();
         sb.Append("{\"t\":\"icons\",\"vis\":").Append(visible ? "true" : "false").Append(",\"r\":[");
@@ -1343,7 +1380,7 @@ class WallpaperForm : Form
         lastIcons = json;
         if (IconsChanged != null) IconsChanged(json);
         Post(json);
-        Log.Write(string.Format("图标变化：{0} 个，可见={1}", rects.Count, visible));
+        Log.Write(string.Format("图标变化：{0} 个，可见={1}{2}", rects.Count, visible, organizerBoxes > 0 ? ("，organizerBoxes=" + organizerBoxes) : ""));
     }
 
     // ---------------------------------------------------------------- 最大化 / 全屏时暂停
@@ -1360,7 +1397,8 @@ class WallpaperForm : Form
             var cls = new StringBuilder(64);
             Native.GetClassName(fg, cls, 64);
             string c = cls.ToString();
-            if (c != "Progman" && c != "WorkerW" && c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd")
+            if (c != "Progman" && c != "WorkerW" && c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd"
+                && !DesktopOrganizerSupport.IsOrganizerDesktopSurface(fg, c))
             {
                 Native.RECT wr;
                 Native.GetWindowRect(fg, out wr);
@@ -1443,17 +1481,58 @@ class IconReader : IDisposable
         visible = Native.IsWindowVisible(listView);
         var result = new List<Native.RECT>();
         if (!visible) return result;                   // 用户隐藏了桌面图标 → 全是海
-        int count = (int)Native.SendMessage(listView, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero);
+        return ReadItems(listView, proc, mem, Rectangle.Empty);
+    }
+
+    public List<Native.RECT> ReadExternalListView(IntPtr targetListView, Rectangle screen)
+    {
+        if (targetListView == IntPtr.Zero || !Native.IsWindow(targetListView) || !Native.IsWindowVisible(targetListView))
+            return null;
+        uint pid;
+        Native.GetWindowThreadProcessId(targetListView, out pid);
+        if (pid == 0) return null;
+        IntPtr p = Native.OpenProcess(0x0008 | 0x0010 | 0x0020, false, pid);
+        if (p == IntPtr.Zero) return null;
+        IntPtr m = IntPtr.Zero;
+        try
+        {
+            m = Native.VirtualAllocEx(p, IntPtr.Zero, new IntPtr(64), 0x1000 | 0x2000, 0x04);
+            if (m == IntPtr.Zero) return null;
+            return ReadItems(targetListView, p, m, screen);
+        }
+        finally
+        {
+            if (m != IntPtr.Zero) Native.VirtualFreeEx(p, m, IntPtr.Zero, 0x8000);
+            Native.CloseHandle(p);
+        }
+    }
+
+    List<Native.RECT> ReadItems(IntPtr lv, IntPtr targetProc, IntPtr targetMem, Rectangle maxScreen)
+    {
+        var result = new List<Native.RECT>();
+        int count = (int)Native.SendMessage(lv, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero);
+        if (count <= 0 || count > 2048) return result;
         var origin = new Native.POINT();
-        Native.ClientToScreen(listView, ref origin);
+        Native.ClientToScreen(lv, ref origin);
         for (int i = 0; i < count; i++)
         {
             var r = new Native.RECT();                 // Left = LVIR_BOUNDS（0）：图标 + 文字的整体范围
             IntPtr n;
-            if (!Native.WriteProcessMemory(proc, mem, ref r, 16, out n)) { Close(); return null; }
-            Native.SendMessage(listView, 0x100E /* LVM_GETITEMRECT */, new IntPtr(i), mem);
-            if (!Native.ReadProcessMemory(proc, mem, out r, 16, out n)) { Close(); return null; }
+            if (!Native.WriteProcessMemory(targetProc, targetMem, ref r, 16, out n))
+            {
+                if (lv == listView) Close();
+                return null;
+            }
+            Native.SendMessage(lv, 0x100E /* LVM_GETITEMRECT */, new IntPtr(i), targetMem);
+            if (!Native.ReadProcessMemory(targetProc, targetMem, out r, 16, out n))
+            {
+                if (lv == listView) Close();
+                return null;
+            }
             r.Left += origin.X; r.Right += origin.X; r.Top += origin.Y; r.Bottom += origin.Y;
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            if (w <= 4 || h <= 4) continue;
+            if (!maxScreen.IsEmpty && (w >= maxScreen.Width * 9 / 10 || h >= maxScreen.Height * 9 / 10)) continue;
             result.Add(r);
         }
         return result;
@@ -1467,6 +1546,482 @@ class IconReader : IDisposable
     }
 
     public void Dispose() { Close(); }
+}
+
+// 桌面整理软件与小组件避让（含酷呆桌面 Coodesker 注入 explorer.exe 的收纳格子与小组件）
+static class DesktopOrganizerSupport
+{
+    const int WS_EX_TRANSPARENT = 0x00000020;
+    const uint GA_PARENT = 1;
+    const int MAX_ROOTS = 16;
+    const int MAX_CHILDREN_PER_ROOT = 256;
+
+    static readonly object CacheSync = new object();
+    static readonly Stopwatch Clock = Stopwatch.StartNew();
+    static readonly Dictionary<uint, CachedProcess> ProcessCache = new Dictionary<uint, CachedProcess>();
+    static uint cachedSelfPid;
+
+    struct CachedProcess
+    {
+        public string LowerName;
+        public long ExpiresAtMs;
+    }
+
+    static readonly HashSet<string> NativeExplorerClasses = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32", "SysHeader32", "ScrollBar",
+        "Edit", "Static", "Button", "ComboBox", "ListBox", "tooltips_class32", "msctls_statusbar32",
+        "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "CabinetWClass", "ExploreWClass",
+        "ApplicationFrameWindow", "DirectUIHWND", "DUIViewWndClassName",
+        "MSTaskListWClass", "MSTaskSwWClass", "TrayNotifyWnd", "ReBarWindow32", "ToolbarWindow32",
+        "NotifyIconOverflowWindow", "TaskListThumbnailWnd", "ThumbnailDeviceHelperWnd",
+        "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow",
+        "Windows.UI.Core.CoreWindow", "ForegroundStaging", "ApplicationManager_ImmersiveShellWindow",
+        "#32768", "#32769", "#32770", "#32771", "#32772"
+    };
+
+    static readonly HashSet<string> KnownOrganizerProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "coodesker", "coodesker-x64", "coodesker-x86", "coodesker32", "coodesker64", "coodeskerservice", "coolbox",
+        "desktopmgr", "desktopmgr64", "deskgo", "qdesktop",
+        "360desktop", "360desktop64", "360desktoplite", "360desktoplite64",
+        "360desktopbox", "360desktopbox64", "360desk", "360desk64", "360desktopassistant", "360daypop",
+        "xzdesktop", "xzdesktop64", "xiaozhi",
+        "fences", "fencesmenu64", "desktopdock", "desktopdock64",
+        "rainmeter", "kdesk", "kdesk64", "wpsdesktop", "honordesktop", "zonehost"
+    };
+
+    static readonly HashSet<string> KnownOrganizerClassesExact = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "_cls_desk_", "_cls_widget_", "_win_xwnd_",
+        "TXMiniSkin", "360DirectUICls", "FencesDesktopWindow", "ZoneHost",
+        "MeterWindow", "XZDesktopWnd", "WpsDesktopWindow", "HonorMagicDesktop",
+        "NewExplorerFileCardWindow", "NewExplorerWebCardWindow"
+    };
+
+    static readonly string[] KnownOrganizerClassPrefixes =
+    {
+        "Q360Desktop", "360Desktop", "360Box", "DeskBox", "CoolBox", "Coodesker", "DesktopDock", "deskhostwnd_"
+    };
+
+    static uint SelfPid()
+    {
+        if (cachedSelfPid == 0) cachedSelfPid = (uint)Process.GetCurrentProcess().Id;
+        return cachedSelfPid;
+    }
+
+    internal static bool HasWindowCaption(int style)
+    {
+        return (style & Native.WS_CAPTION) == Native.WS_CAPTION;
+    }
+
+    internal static bool IsNativeExplorerDesktopClass(string className)
+    {
+        return string.IsNullOrEmpty(className) || NativeExplorerClasses.Contains(className);
+    }
+
+    // 酷呆桌面 Native-x64.dll 注入 explorer.exe 后创建的收纳盒子与智能盒子：
+    // Win32 类名复用 SysListView32，通过窗口标题 "_name_box_" / "_name_smart_" 区分原生 FolderView
+    internal static bool IsCoodeskerBoxWindow(string className, string title)
+    {
+        if (!string.Equals(className, "SysListView32", StringComparison.Ordinal)) return false;
+        if (string.IsNullOrEmpty(title)) return false;
+        return string.Equals(title, "_name_box_", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(title, "_name_smart_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsCoodeskerCanvasWindow(string className, string title)
+    {
+        if (string.Equals(className, "_cls_desk_", StringComparison.Ordinal)) return true;
+        return string.Equals(className, "SysListView32", StringComparison.Ordinal)
+            && string.Equals(title, "Coodesker", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsKnownOrganizerWindowClass(string className)
+    {
+        if (string.IsNullOrEmpty(className)) return false;
+        if (KnownOrganizerClassesExact.Contains(className)) return true;
+        for (int i = 0; i < KnownOrganizerClassPrefixes.Length; i++)
+            if (className.StartsWith(KnownOrganizerClassPrefixes[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    internal static bool IsKnownOrganizerProcess(string lowerProcessName)
+    {
+        return !string.IsNullOrEmpty(lowerProcessName) && KnownOrganizerProcesses.Contains(lowerProcessName);
+    }
+
+    internal static bool IsCompetingWallpaperWindow(string lowerProcessName, string className)
+    {
+        if (!string.IsNullOrEmpty(className) && className.StartsWith("WPEDesktop", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.IsNullOrEmpty(lowerProcessName)) return false;
+        return lowerProcessName == "wallpaper32" || lowerProcessName == "wallpaper64"
+            || lowerProcessName == "lively" || lowerProcessName == "sucrose.player";
+    }
+
+    internal static bool IsFullScreenCanvasClass(string className)
+    {
+        return string.Equals(className, "_cls_desk_", StringComparison.Ordinal)
+            || string.Equals(className, "360DirectUICls", StringComparison.Ordinal)
+            || string.Equals(className, "TXMiniSkin", StringComparison.Ordinal);
+    }
+
+    internal static bool ShouldInspectOrganizerWindow(
+        bool isDesktopChild, bool isOwnProcess, bool isShellProcess,
+        string lowerProcessName, string className, string title,
+        int style, int exStyle, bool zoomed)
+    {
+        if (isOwnProcess || zoomed) return false;
+        if (IsCompetingWallpaperWindow(lowerProcessName, className)) return false;
+
+        // 酷呆桌面盒子以 SysListView32 + _name_box_/_name_smart_ 形式存在于 explorer.exe 中
+        if (IsCoodeskerBoxWindow(className, title)) return true;
+
+        bool isExplorer = isShellProcess || string.Equals(lowerProcessName, "explorer", StringComparison.OrdinalIgnoreCase);
+        bool isKnownClass = IsKnownOrganizerWindowClass(className);
+        if (isExplorer)
+        {
+            if (IsNativeExplorerDesktopClass(className)) return false;
+            if (!isDesktopChild && !isKnownClass) return false;
+        }
+
+        if (!isDesktopChild && HasWindowCaption(style)) return false;
+
+        bool isKnown = isKnownClass || IsKnownOrganizerProcess(lowerProcessName);
+        if (!isDesktopChild && !isKnown) return false;
+
+        bool isTransparent = (exStyle & WS_EX_TRANSPARENT) != 0;
+        if (isTransparent && !isKnown) return false;
+
+        return true;
+    }
+
+    internal static bool IsBoxSizedForMonitor(Native.RECT r, Rectangle monitor)
+    {
+        int w = r.Right - r.Left, h = r.Bottom - r.Top;
+        if (w < 56 || h < 48) return false;
+        if (monitor.Width <= 0 || monitor.Height <= 0) return false;
+        if (w > monitor.Width * 90 / 100 || h > monitor.Height * 90 / 100) return false;
+
+        long interW = Math.Max(0L, (long)Math.Min(r.Right, monitor.Right) - Math.Max(r.Left, monitor.Left));
+        long interH = Math.Max(0L, (long)Math.Min(r.Bottom, monitor.Bottom) - Math.Max(r.Top, monitor.Top));
+        if (interW < 48 || interH < 40) return false;
+        double coverage = (double)(interW * interH) / ((double)monitor.Width * monitor.Height);
+        return coverage < 0.50;
+    }
+
+    static string ProcessNameForPid(uint pid)
+    {
+        if (pid == 0) return "";
+        long now = Clock.ElapsedMilliseconds;
+        lock (CacheSync)
+        {
+            CachedProcess cached;
+            if (ProcessCache.TryGetValue(pid, out cached) && now < cached.ExpiresAtMs)
+                return cached.LowerName;
+        }
+        string name = QueryProcessName(pid);
+        lock (CacheSync)
+        {
+            if (ProcessCache.Count > 256) ProcessCache.Clear();
+            ProcessCache[pid] = new CachedProcess { LowerName = name, ExpiresAtMs = now + 5000 };
+        }
+        return name;
+    }
+
+    static string QueryProcessName(uint pid)
+    {
+        IntPtr h = Native.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+        if (h != IntPtr.Zero)
+        {
+            try
+            {
+                var sb = new StringBuilder(260);
+                int len = sb.Capacity;
+                if (Native.QueryFullProcessImageName(h, 0, sb, ref len) && len > 0)
+                    return Path.GetFileNameWithoutExtension(sb.ToString(0, len)).ToLowerInvariant();
+            }
+            catch { }
+            finally { Native.CloseHandle(h); }
+        }
+        try
+        {
+            using (Process p = Process.GetProcessById((int)pid))
+                return (p.ProcessName ?? "").ToLowerInvariant();
+        }
+        catch { return ""; }
+    }
+
+    static bool IsVisibleUncloakedWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
+        int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+        if ((ex & Native.WS_EX_LAYERED) != 0)
+        {
+            uint key; byte alpha; uint flags;
+            if (Native.GetLayeredWindowAttributes(hwnd, out key, out alpha, out flags) && (flags & Native.LWA_ALPHA) != 0 && alpha < 15)
+                return false;
+        }
+        int cloaked = 0;
+        if (Native.DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0)
+            return false;
+        return true;
+    }
+
+    static bool IsEmbeddedInDesktopShell(IntPtr hwnd)
+    {
+        var cls = new StringBuilder(64);
+        IntPtr cur = hwnd;
+        for (int depth = 0; depth < 6 && cur != IntPtr.Zero; depth++)
+        {
+            IntPtr parent = Native.GetAncestor(cur, GA_PARENT);
+            if (parent == IntPtr.Zero || parent == cur) break;
+            cls.Length = 0;
+            Native.GetClassName(parent, cls, 64);
+            string c = cls.ToString();
+            if (c == "Progman" || c == "WorkerW" || c == "SHELLDLL_DefView") return true;
+            cur = parent;
+        }
+        return false;
+    }
+
+    // 避免点击酷呆桌面画布或整理盒子时触发「全屏/最大化暂停」
+    public static bool IsOrganizerDesktopSurface(IntPtr hwnd, string className)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        uint pid;
+        Native.GetWindowThreadProcessId(hwnd, out pid);
+        if (pid == 0 || pid == SelfPid()) return false;
+        var titleBuf = new StringBuilder(64);
+        Native.GetWindowText(hwnd, titleBuf, 64);
+        string title = titleBuf.ToString();
+        if (IsCoodeskerBoxWindow(className, title) || IsCoodeskerCanvasWindow(className, title)) return true;
+        if (IsKnownOrganizerWindowClass(className)) return true;
+        string proc = ProcessNameForPid(pid);
+        if (IsKnownOrganizerProcess(proc) && !HasWindowCaption(Native.GetWindowLong(hwnd, Native.GWL_STYLE))) return true;
+        return !IsNativeExplorerDesktopClass(className) && !IsCompetingWallpaperWindow(proc, className) && IsEmbeddedInDesktopShell(hwnd);
+    }
+
+    public static IntPtr FindCoodeskerIconListView()
+    {
+        IntPtr found = IntPtr.Zero;
+        var cls = new StringBuilder(64);
+        var title = new StringBuilder(64);
+        Action<IntPtr> scanRoot = delegate(IntPtr root)
+        {
+            if (root == IntPtr.Zero || found != IntPtr.Zero) return;
+            int visited = 0;
+            Native.EnumChildWindows(root, delegate(IntPtr h, IntPtr l)
+            {
+                if (++visited > MAX_CHILDREN_PER_ROOT) return false;
+                if (!Native.IsWindowVisible(h)) return true;
+                cls.Length = 0; Native.GetClassName(h, cls, 64);
+                if (cls.ToString() != "SysListView32") return true;
+                title.Length = 0; Native.GetWindowText(h, title, 64);
+                if (string.Equals(title.ToString(), "Coodesker", StringComparison.OrdinalIgnoreCase))
+                {
+                    found = h;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+        };
+
+        scanRoot(Native.FindWindow("Progman", null));
+        if (found == IntPtr.Zero)
+        {
+            Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (Native.FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
+                {
+                    scanRoot(h);
+                    return found == IntPtr.Zero;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        return found;
+    }
+
+    public static List<Native.RECT> ReadOrganizerRects(Rectangle screen)
+    {
+        var raw = new List<Native.RECT>();
+        if (!Settings.AvoidDesktopWidgets || screen.Width <= 0 || screen.Height <= 0) return raw;
+
+        uint selfPid = SelfPid();
+        uint shellPid = 0;
+        IntPtr progman = Native.FindWindow("Progman", null);
+        if (progman != IntPtr.Zero) Native.GetWindowThreadProcessId(progman, out shellPid);
+
+        var seenWindows = new HashSet<IntPtr>();
+        var inspectedCanvases = new HashSet<IntPtr>();
+        var desktopRoots = new List<IntPtr>(MAX_ROOTS);
+        var clsBuf = new StringBuilder(64);
+        var titleBuf = new StringBuilder(64);
+
+        Action<IntPtr> addDesktopRoot = delegate(IntPtr root)
+        {
+            if (root == IntPtr.Zero || desktopRoots.Count >= MAX_ROOTS || desktopRoots.Contains(root)) return;
+            desktopRoots.Add(root);
+            IntPtr defView = Native.FindWindowEx(root, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero && Native.IsWindowVisible(defView) && desktopRoots.Count < MAX_ROOTS && !desktopRoots.Contains(defView))
+                desktopRoots.Add(defView);
+            IntPtr w = Native.FindWindowEx(root, IntPtr.Zero, "WorkerW", null);
+            while (w != IntPtr.Zero && desktopRoots.Count < MAX_ROOTS)
+            {
+                if (Native.IsWindowVisible(w) && !desktopRoots.Contains(w)) desktopRoots.Add(w);
+                w = Native.FindWindowEx(root, w, "WorkerW", null);
+            }
+        };
+
+        Action<IntPtr, bool> inspectWindow = null;
+        inspectWindow = delegate(IntPtr w, bool isDesktopChild)
+        {
+            if (w == IntPtr.Zero || !seenWindows.Add(w)) return;
+            uint pid;
+            Native.GetWindowThreadProcessId(w, out pid);
+            if (pid == 0 || pid == selfPid) return;
+
+            int style = Native.GetWindowLong(w, Native.GWL_STYLE);
+            int exStyle = Native.GetWindowLong(w, Native.GWL_EXSTYLE);
+            bool zoomed = Native.IsZoomed(w);
+
+            clsBuf.Length = 0; Native.GetClassName(w, clsBuf, 64);
+            string cls = clsBuf.ToString();
+            titleBuf.Length = 0; Native.GetWindowText(w, titleBuf, 64);
+            string title = titleBuf.ToString();
+
+            string proc = ProcessNameForPid(pid);
+            bool isShell = shellPid != 0 && pid == shellPid;
+            if (!ShouldInspectOrganizerWindow(isDesktopChild, pid == selfPid, isShell, proc, cls, title, style, exStyle, zoomed))
+                return;
+            if (!IsVisibleUncloakedWindow(w)) return;
+
+            Native.RECT r;
+            if (!Native.GetWindowRect(w, out r)) return;
+
+            bool isCoodeskerBox = IsCoodeskerBoxWindow(cls, title);
+            bool isTransparent = (exStyle & WS_EX_TRANSPARENT) != 0;
+            if ((isCoodeskerBox || !isTransparent) && IsBoxSizedForMonitor(r, screen))
+            {
+                raw.Add(r);
+                return;
+            }
+
+            // 整屏容器/画布（如酷呆 _cls_desk_、360DirectUICls、TXMiniSkin）：下钻枚举子窗口找实际盒子
+            if ((IsFullScreenCanvasClass(cls) || IsKnownOrganizerWindowClass(cls) || IsKnownOrganizerProcess(proc))
+                && inspectedCanvases.Count < 8 && inspectedCanvases.Add(w))
+            {
+                int visited = 0;
+                Native.EnumChildWindows(w, delegate(IntPtr child, IntPtr lp)
+                {
+                    if (++visited > MAX_CHILDREN_PER_ROOT) return false;
+                    inspectWindow(child, true);
+                    return true;
+                }, IntPtr.Zero);
+            }
+        };
+
+        if (progman != IntPtr.Zero) addDesktopRoot(progman);
+
+        Native.EnumWindows(delegate(IntPtr top, IntPtr lp)
+        {
+            clsBuf.Length = 0; Native.GetClassName(top, clsBuf, 64);
+            string cls = clsBuf.ToString();
+            if ((cls == "WorkerW" || cls == "Progman") && Native.IsWindowVisible(top))
+            {
+                addDesktopRoot(top);
+                return true;
+            }
+            inspectWindow(top, false);
+            return true;
+        }, IntPtr.Zero);
+
+        // 递归扫描桌面根窗口（Progman / SHELLDLL_DefView / WorkerW）的所有子孙窗口，
+        // 以捕获酷呆挂在 FolderView / _cls_desk_ 内部的 _name_box_ 与 _name_smart_ 盒子
+        for (int i = 0; i < desktopRoots.Count; i++)
+        {
+            int childVisited = 0;
+            Native.EnumChildWindows(desktopRoots[i], delegate(IntPtr child, IntPtr lp)
+            {
+                if (++childVisited > MAX_CHILDREN_PER_ROOT) return false;
+                inspectWindow(child, true);
+                return true;
+            }, IntPtr.Zero);
+        }
+
+        return DeduplicateBoxes(raw);
+    }
+
+    internal static double ContainedRatio(Native.RECT inner, Native.RECT outer)
+    {
+        long iw = Math.Max(0L, (long)inner.Right - inner.Left);
+        long ih = Math.Max(0L, (long)inner.Bottom - inner.Top);
+        long area = iw * ih;
+        if (area <= 0) return 0;
+        long ox = Math.Max(0L, (long)Math.Min(inner.Right, outer.Right) - Math.Max(inner.Left, outer.Left));
+        long oy = Math.Max(0L, (long)Math.Min(inner.Bottom, outer.Bottom) - Math.Max(inner.Top, outer.Top));
+        return (double)(ox * oy) / area;
+    }
+
+    internal static List<Native.RECT> DeduplicateBoxes(List<Native.RECT> boxes)
+    {
+        var result = new List<Native.RECT>();
+        if (boxes == null || boxes.Count == 0) return result;
+        // 面积大的优先保留（如盒子外框覆盖内部 SysListView32 列表时只保留一个外框）
+        var sorted = new List<Native.RECT>(boxes);
+        sorted.Sort(delegate(Native.RECT a, Native.RECT b)
+        {
+            long areaA = (long)(a.Right - a.Left) * (a.Bottom - a.Top);
+            long areaB = (long)(b.Right - b.Left) * (b.Bottom - b.Top);
+            return areaB.CompareTo(areaA);
+        });
+        for (int i = 0; i < sorted.Count; i++)
+        {
+            Native.RECT cand = sorted[i];
+            bool dup = false;
+            for (int j = 0; j < result.Count; j++)
+            {
+                if (ContainedRatio(cand, result[j]) >= 0.85) { dup = true; break; }
+            }
+            if (!dup) result.Add(cand);
+        }
+        return result;
+    }
+
+    internal static List<Native.RECT> MergeIconsAndBoxes(List<Native.RECT> icons, List<Native.RECT> boxes, Rectangle screen)
+    {
+        var merged = new List<Native.RECT>();
+        if (boxes != null)
+        {
+            for (int i = 0; i < boxes.Count; i++)
+                if (IntersectsScreen(boxes[i], screen)) merged.Add(boxes[i]);
+        }
+        if (icons != null)
+        {
+            for (int i = 0; i < icons.Count; i++)
+            {
+                Native.RECT ic = icons[i];
+                if (!IntersectsScreen(ic, screen)) continue;
+                bool insideBox = false;
+                if (boxes != null)
+                {
+                    for (int j = 0; j < boxes.Count; j++)
+                        if (ContainedRatio(ic, boxes[j]) >= 0.75) { insideBox = true; break; }
+                }
+                if (!insideBox) merged.Add(ic);
+            }
+        }
+        return merged;
+    }
+
+    static bool IntersectsScreen(Native.RECT r, Rectangle screen)
+    {
+        if (screen.IsEmpty) return true;
+        return r.Right > screen.Left && r.Left < screen.Right && r.Bottom > screen.Top && r.Top < screen.Bottom;
+    }
 }
 
 static class Native
@@ -1484,7 +2039,13 @@ static class Native
     [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr p);
     public delegate void WinEventDelegate(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
     [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint gaFlags);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventDelegate proc, uint pid, uint tid, uint flags);
     [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
     public const int WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_POPUP = unchecked((int)0x80000000);

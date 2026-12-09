@@ -10,6 +10,8 @@
     "langAutoWith": "跟随系统（{name}）",
     "autostart": "开机自动启动",
     "autostartTitle": "开机后自动运行 Deskland",
+    "avoidDesktopWidgets": "避让桌面整理与小组件",
+    "avoidDesktopWidgetsTitle": "自动识别桌面整理、助手类软件的收纳格子与桌面小组件，让动态壁纸主动避开",
     "autostartBlocked": "开机自动启动可能被拦截了",
     "autostartWarnSw": "这次开机时 Deskland 没有自动启动，可能是被{sw}拦下了。请打开{sw}，在「启动项管理」里找到 Deskland，改成「允许」。",
     "autostartWarnGeneric": "这次开机时 Deskland 没有自动启动，可能是被安全软件或系统的「启动应用」设置拦下了。请在安全软件的「启动项管理」或 Windows 设置 → 应用 → 启动 里，把 Deskland 打开。",

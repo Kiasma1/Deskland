@@ -282,6 +282,9 @@
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c1.8 1.7 2.7 3.8 2.7 6.2S9.8 12.5 8 14.2C6.2 12.5 5.3 10.4 5.3 8S6.2 3.5 8 1.8z"/></svg>
       <select id="lang" data-i18n-title="language" aria-label="Language"></select>
     </label>
+    <label class="switch-row" data-i18n-title="avoidDesktopWidgetsTitle" title="自动识别桌面整理、助手类软件的收纳格子与桌面小组件，让动态壁纸主动避开">
+      <span data-i18n="avoidDesktopWidgets">避让桌面整理与小组件</span><input type="checkbox" id="avoidDesktopWidgets" checked><i class="switch"></i>
+    </label>
     <label class="switch-row" data-i18n-title="autostartTitle" title="开机后自动运行 Deskland">
       <span data-i18n="autostart">开机自动启动</span><input type="checkbox" id="autostart"><i class="switch"></i>
     </label>
@@ -616,6 +619,7 @@ function flashSaved() {
 }
 
 $('autostart').addEventListener('change', e => send({ t: 'autostart', v: e.target.checked }));
+$('avoidDesktopWidgets').addEventListener('change', e => send({ t: 'avoidDesktopWidgets', v: e.target.checked }));
 $('adaptive').addEventListener('change', e => setParam('adaptive', e.target.checked ? 1 : 0));
 $('autostartWarnOk').addEventListener('click', () => { state.autostartWarn = false; showAutostartWarn(); send({ t: 'autostartWarnSeen' }); });
 // 开机自启被拦的提醒：宿主只给安全软件的名字，句子按界面语言拼
@@ -791,6 +795,7 @@ function onHost(m) {
       state.params = m.params || {};
       state.screen = m.screen;
       $('autostart').checked = !!m.autostart;
+      $('avoidDesktopWidgets').checked = m.avoidDesktopWidgets !== false;
       state.autostartWarn = !!m.autostartWarn;
       state.autostartSw = m.autostartSw || '';
       showAutostartWarn();
@@ -820,6 +825,8 @@ function onHost(m) {
     updateFoot();
   } else if (m.t === 'autostart') {
     $('autostart').checked = !!m.v;
+  } else if (m.t === 'avoidDesktopWidgets') {
+    $('avoidDesktopWidgets').checked = !!m.v;
   } else if (m.t === 'recProgress') {
     shareProgress(m.p);
   } else if (m.t === 'shareResult') {
@@ -834,7 +841,7 @@ function mockHost() {
   for (let c = 0; c < 4; c++) for (let row = 0; row < 9; row++) cell(c, row);
   for (const [c, row] of [[6, 0], [6, 1], [7, 3], [8, 3], [8, 4], [12, 1], [13, 1], [14, 1], [13, 2], [14, 2], [20, 0], [21, 0], [19, 5], [20, 5]]) cell(c, row);
   const bl = browserLang();
-  onHost({ t: 'init', theme: 'beach', params: {}, screen: { w: W * k, h: H * k }, autostart: false, lang: 'auto', langEff: bl, langSys: bl });
+  onHost({ t: 'init', theme: 'beach', params: {}, screen: { w: W * k, h: H * k }, autostart: false, avoidDesktopWidgets: true, lang: 'auto', langEff: bl, langSys: bl });
   onHost({ t: 'icons', vis: true, r });
   if (new URLSearchParams(location.search).has('updateDemo')) onHost({ t: 'updateState', version: '0.2.0', status: 'available', progress: -1 });
 }
