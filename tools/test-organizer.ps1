@@ -87,6 +87,49 @@ static class OrganizerTests
             mon);
         Assert(merged.Count == 3, "Merge keeps 2 boxes + 1 loose icon outside boxes -> 3");
 
+        // 7. FolderView 视觉占位提取测试（单图标+文字桥接、顶部 24px 折叠栏、L 型图标群分块、满屏/噪点过滤）
+        int cols = 320, rows = 180, cell = 8; // 2560x1440
+        var grid = new bool[rows, cols];
+        Action<int, int, int, int> fill = (x0, y0, x1, y1) =>
+        {
+            for (int y = y0; y <= y1; y++)
+                for (int x = x0; x <= x1; x++)
+                    grid[y, x] = true;
+        };
+        // 顶部 3 个酷呆折叠栏（高度 3*8=24px）
+        fill(50, 1, 130, 3);
+        fill(140, 1, 220, 3);
+        fill(230, 1, 305, 3);
+        // 单个散落图标（图形 + 1 格空隙 + 下方文字，应桥接成 1 个矩形）
+        fill(150, 80, 156, 86);
+        fill(150, 88, 156, 90);
+        // 1x1 噪点（应过滤）
+        fill(0, 0, 1, 1);
+
+        var visRects = DesktopOrganizerSupport.ExtractRectsFromOccupancyGrid(grid, cols, rows, cell, 0, 0, mon);
+        Assert(visRects.Count == 4, "Visual grid extracts 3 top bars + 1 bridged icon (noise filtered), got " + visRects.Count);
+
+        // L 型大图标群应拆分成多个子块，不能覆盖右上角空白区
+        var lGrid = new bool[rows, cols];
+        for (int y = 20; y <= 80; y++) for (int x = 10; x <= 18; x++) lGrid[y, x] = true;
+        for (int y = 72; y <= 80; y++) for (int x = 10; x <= 70; x++) lGrid[y, x] = true;
+        var lRects = DesktopOrganizerSupport.ExtractRectsFromOccupancyGrid(lGrid, cols, rows, cell, 0, 0, mon);
+        Assert(lRects.Count >= 4, "L-shaped cluster subdivided into tiles, got " + lRects.Count);
+        bool coversEmptyCorner = false;
+        for (int i = 0; i < lRects.Count; i++)
+        {
+            var r = lRects[i];
+            // 空角中心 (45*8=360, 35*8=280) 不应落入任何矩形
+            if (r.Left <= 360 && r.Right >= 360 && r.Top <= 280 && r.Bottom >= 280) coversEmptyCorner = true;
+        }
+        Assert(!coversEmptyCorner, "L-shaped subdivision leaves empty inner corner uncovered");
+
+        // 满屏不透明帧应被拒绝（防把整屏当成一个巨型云朵）
+        var fullGrid = new bool[rows, cols];
+        for (int y = 0; y < rows; y++) for (int x = 0; x < cols; x++) fullGrid[y, x] = true;
+        var fullRects = DesktopOrganizerSupport.ExtractRectsFromOccupancyGrid(fullGrid, cols, rows, cell, 0, 0, mon);
+        Assert(fullRects.Count == 0, "Full-screen opaque frame rejected");
+
         Console.WriteLine(string.Format("OrganizerTests: {0} passed, {1} failed", passed, failed));
         return failed == 0 ? 0 : 1;
     }

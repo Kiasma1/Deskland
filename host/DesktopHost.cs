@@ -1013,6 +1013,9 @@ class WallpaperForm : Form
     string lastIcons = "";
     int lastPause = -1;
     bool manualPause, shuttingDown;
+    readonly Stopwatch visualScanClock = Stopwatch.StartNew();
+    long lastVisualScanMs = -100000;
+    List<Native.RECT> cachedVisualRects = new List<Native.RECT>();
 
     public bool Fatal { get; private set; }
 
@@ -1049,7 +1052,7 @@ class WallpaperForm : Form
     }
 
     public void SetManualPause(bool v) { manualPause = v; PollForeground(); }
-    public void RefreshIconsNow() { PollIcons(); }
+    public void RefreshIconsNow() { lastVisualScanMs = -100000; PollIcons(); }
 
     // ---- 一键分享：请页面画一张打好马赛克的桌面图（页面不截屏，只用图标的位置） ----
     Action<string, string, string> snapshotDone;           // (缩略图, 整张 PNG, 出错信息)
@@ -1346,6 +1349,7 @@ class WallpaperForm : Form
         bool visible;
         List<Native.RECT> rects = reader.Read(out visible);
         int organizerBoxes = 0;
+        int visualBoxes = 0;
         if (Settings.AvoidDesktopWidgets)
         {
             if (rects == null) rects = new List<Native.RECT>();
@@ -1361,7 +1365,31 @@ class WallpaperForm : Form
             }
             List<Native.RECT> boxes = DesktopOrganizerSupport.ReadOrganizerRects(screen);
             organizerBoxes = boxes.Count;
-            if (organizerBoxes > 0 || rects.Count > 0) visible = true;
+
+            // 酷呆等 Hook FolderView 自绘的桌面整理软件：原生 lvCount=0 且无独立盒子 HWND，
+            // 通过对 FolderView 做节流 PrintWindow 像素占位提取，直接捕获全部自绘图标与折叠/展开盒子
+            if (rects.Count == 0 && organizerBoxes == 0 && reader.ListViewHandle != IntPtr.Zero
+                && DesktopOrganizerSupport.HasCustomDesktopTakeover(reader.ListViewHandle))
+            {
+                long nowMs = visualScanClock.ElapsedMilliseconds;
+                if (nowMs - lastVisualScanMs >= 1200)
+                {
+                    lastVisualScanMs = nowMs;
+                    cachedVisualRects = DesktopOrganizerSupport.ReadVisualSurfaceRects(
+                        reader.ListViewHandle, screen, Screen.PrimaryScreen.WorkingArea);
+                }
+                if (cachedVisualRects.Count > 0)
+                {
+                    boxes = cachedVisualRects;
+                    visualBoxes = boxes.Count;
+                }
+            }
+            else if (cachedVisualRects.Count > 0)
+            {
+                cachedVisualRects = new List<Native.RECT>();
+            }
+
+            if (organizerBoxes > 0 || visualBoxes > 0 || rects.Count > 0) visible = true;
             rects = DesktopOrganizerSupport.MergeIconsAndBoxes(rects, boxes, screen);
         }
         if (rects == null) return;
@@ -1380,7 +1408,10 @@ class WallpaperForm : Form
         lastIcons = json;
         if (IconsChanged != null) IconsChanged(json);
         Post(json);
-        Log.Write(string.Format("图标变化：{0} 个，可见={1}{2}", rects.Count, visible, organizerBoxes > 0 ? ("，organizerBoxes=" + organizerBoxes) : ""));
+        string suffix = "";
+        if (organizerBoxes > 0) suffix += "，organizerBoxes=" + organizerBoxes;
+        if (visualBoxes > 0) suffix += "，visualBoxes=" + visualBoxes;
+        Log.Write(string.Format("图标变化：{0} 个，可见={1}{2}", rects.Count, visible, suffix));
     }
 
     // ---------------------------------------------------------------- 最大化 / 全屏时暂停
@@ -1443,6 +1474,7 @@ class WallpaperForm : Form
 class IconReader : IDisposable
 {
     IntPtr listView, proc, mem;
+    public IntPtr ListViewHandle { get { return listView; } }
 
     static IntPtr FindListView()
     {
@@ -2022,6 +2054,236 @@ static class DesktopOrganizerSupport
         if (screen.IsEmpty) return true;
         return r.Right > screen.Left && r.Left < screen.Right && r.Bottom > screen.Top && r.Top < screen.Bottom;
     }
+
+    // ---- FolderView 自绘表面视觉占位提取（适配酷呆等 Detours Hook FolderView 绘制的整理软件） ----
+    const int VISUAL_CELL = 8;
+    const int VISUAL_RGB_THRESHOLD = 8;
+    static Bitmap visualBmp;
+    static byte[] visualBuf;
+
+    public static bool HasCustomDesktopTakeover(IntPtr listView)
+    {
+        if (listView == IntPtr.Zero || !Native.IsWindow(listView)) return false;
+        IntPtr defView = Native.GetAncestor(listView, GA_PARENT);
+        if (defView != IntPtr.Zero)
+        {
+            if (Native.FindWindowEx(defView, IntPtr.Zero, "_cls_desk_", null) != IntPtr.Zero) return true;
+            if (Native.FindWindowEx(defView, IntPtr.Zero, "360DirectUICls", null) != IntPtr.Zero) return true;
+            if (Native.FindWindowEx(defView, IntPtr.Zero, "TXMiniSkin", null) != IntPtr.Zero) return true;
+        }
+        // 兜底：存在已知桌面整理进程且原生 FolderView 为空时也启用视觉提取
+        try
+        {
+            string[] names = { "coodesker-x64", "coodesker", "coodesker-x86", "coodesker64" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                Process[] ps = Process.GetProcessesByName(names[i]);
+                bool found = ps.Length > 0;
+                for (int j = 0; j < ps.Length; j++) ps[j].Dispose();
+                if (found) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    public static List<Native.RECT> ReadVisualSurfaceRects(IntPtr listView, Rectangle screen, Rectangle workArea)
+    {
+        var empty = new List<Native.RECT>();
+        if (listView == IntPtr.Zero || !Native.IsWindow(listView) || !Native.IsWindowVisible(listView)) return empty;
+        Native.RECT wr;
+        if (!Native.GetWindowRect(listView, out wr)) return empty;
+        int w = wr.Right - wr.Left, h = wr.Bottom - wr.Top;
+        if (w < 100 || h < 100 || w > 8192 || h > 4320) return empty;
+
+        if (visualBmp == null || visualBmp.Width != w || visualBmp.Height != h)
+        {
+            if (visualBmp != null) visualBmp.Dispose();
+            visualBmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            visualBuf = null;
+        }
+
+        using (Graphics g = Graphics.FromImage(visualBmp))
+        {
+            g.Clear(Color.FromArgb(0, 0, 0, 0));
+            IntPtr hdc = g.GetHdc();
+            try
+            {
+                // PW_CLIENTONLY | PW_RENDERFULLCONTENT = 3，失败时回退 0
+                if (!Native.PrintWindow(listView, hdc, 3))
+                    Native.PrintWindow(listView, hdc, 0);
+            }
+            finally { g.ReleaseHdc(hdc); }
+        }
+
+        int cols = (w + VISUAL_CELL - 1) / VISUAL_CELL;
+        int rows = (h + VISUAL_CELL - 1) / VISUAL_CELL;
+        bool[,] grid = new bool[rows, cols];
+
+        var bd = visualBmp.LockBits(new Rectangle(0, 0, w, h),
+            System.Drawing.Imaging.ImageLockMode.ReadOnly,
+            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = bd.Stride;
+            int need = stride * h;
+            if (visualBuf == null || visualBuf.Length < need) visualBuf = new byte[need];
+            Marshal.Copy(bd.Scan0, visualBuf, 0, need);
+
+            // 排除任务栏区域，防止底部边缘出现杂点
+            int minY = 0, maxY = h;
+            int minX = 0, maxX = w;
+            if (!workArea.IsEmpty)
+            {
+                minX = Math.Max(0, workArea.Left - wr.Left);
+                maxX = Math.Min(w, workArea.Right - wr.Left);
+                minY = Math.Max(0, workArea.Top - wr.Top);
+                maxY = Math.Min(h, workArea.Bottom - wr.Top);
+            }
+
+            for (int y = minY; y < maxY; y += 2)
+            {
+                int rowOff = y * stride;
+                int gy = y / VISUAL_CELL;
+                for (int x = minX; x < maxX; x += 2)
+                {
+                    int p = rowOff + x * 4;
+                    if (visualBuf[p] > VISUAL_RGB_THRESHOLD
+                        || visualBuf[p + 1] > VISUAL_RGB_THRESHOLD
+                        || visualBuf[p + 2] > VISUAL_RGB_THRESHOLD)
+                    {
+                        grid[gy, x / VISUAL_CELL] = true;
+                    }
+                }
+            }
+        }
+        finally { visualBmp.UnlockBits(bd); }
+
+        return ExtractRectsFromOccupancyGrid(grid, cols, rows, VISUAL_CELL, wr.Left, wr.Top, screen);
+    }
+
+    internal static List<Native.RECT> ExtractRectsFromOccupancyGrid(
+        bool[,] grid, int cols, int rows, int cellSize, int originX, int originY, Rectangle screen)
+    {
+        var result = new List<Native.RECT>();
+        if (grid == null || cols <= 0 || rows <= 0 || cellSize <= 0) return result;
+
+        int totalCells = cols * rows;
+        int occupiedCount = 0;
+        for (int y = 0; y < rows; y++)
+            for (int x = 0; x < cols; x++)
+                if (grid[y, x]) occupiedCount++;
+
+        // 全空或几乎满屏不透明（例如意外捕获到了不透明背景）直接放弃
+        if (occupiedCount == 0 || occupiedCount > totalCells * 82 / 100) return result;
+
+        // 纵向桥接 1 格空隙（<= 8px）：让单个图标的图形与其下方文字标签合成一个矩形，不横向粘连相邻图标
+        bool[,] bridged = (bool[,])grid.Clone();
+        for (int y = 1; y < rows - 1; y++)
+            for (int x = 0; x < cols; x++)
+                if (!grid[y, x] && grid[y - 1, x] && grid[y + 1, x])
+                    bridged[y, x] = true;
+
+        int[,] compId = new int[rows, cols];
+        int curComp = 0;
+        int[] qx = new int[totalCells];
+        int[] qy = new int[totalCells];
+        int[] dx = { -1, 1, 0, 0 };
+        int[] dy = { 0, 0, -1, 1 };
+
+        for (int sy = 0; sy < rows; sy++)
+        {
+            for (int sx = 0; sx < cols; sx++)
+            {
+                if (!bridged[sy, sx] || compId[sy, sx] != 0) continue;
+                curComp++;
+                int head = 0, tail = 0;
+                qx[tail] = sx; qy[tail] = sy; tail++;
+                compId[sy, sx] = curComp;
+
+                int minX = sx, maxX = sx, minY = sy, maxY = sy;
+                int origCells = 0;
+                while (head < tail)
+                {
+                    int cx = qx[head], cy = qy[head]; head++;
+                    if (grid[cy, cx]) origCells++;
+                    if (cx < minX) minX = cx;
+                    if (cx > maxX) maxX = cx;
+                    if (cy < minY) minY = cy;
+                    if (cy > maxY) maxY = cy;
+
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int nx = cx + dx[k], ny = cy + dy[k];
+                        if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && bridged[ny, nx] && compId[ny, nx] == 0)
+                        {
+                            compId[ny, nx] = curComp;
+                            qx[tail] = nx; qy[tail] = ny; tail++;
+                        }
+                    }
+                }
+
+                int bw = (maxX - minX + 1) * cellSize;
+                int bh = (maxY - minY + 1) * cellSize;
+                // 过滤极小噪点（如 1x1 滚动条/光标残影），但保留高度 ~24px 的酷呆折叠栏
+                if (bw < 28 || bh < 18 || origCells < 4) continue;
+                if (!screen.IsEmpty && bw > screen.Width * 92 / 100 && bh > screen.Height * 92 / 100) continue;
+
+                int bboxCells = (maxX - minX + 1) * (maxY - minY + 1);
+                double fillRatio = (double)origCells / bboxCells;
+
+                // 紧凑矩形（单图标、折叠条、展开盒子）直接输出外接矩形；
+                // 大面积不规则图标群（如左侧多列高低不齐的图标）按 80px 网格拆分，防止空白角落长云
+                if (fillRatio >= 0.45 || (bw <= 180 && bh <= 180))
+                {
+                    result.Add(new Native.RECT
+                    {
+                        Left = originX + minX * cellSize,
+                        Top = originY + minY * cellSize,
+                        Right = originX + (maxX + 1) * cellSize,
+                        Bottom = originY + (maxY + 1) * cellSize
+                    });
+                }
+                else
+                {
+                    int tileCells = Math.Max(1, 80 / cellSize);
+                    for (int ty = minY; ty <= maxY; ty += tileCells)
+                    {
+                        int tyEnd = Math.Min(maxY, ty + tileCells - 1);
+                        for (int tx = minX; tx <= maxX; tx += tileCells)
+                        {
+                            int txEnd = Math.Min(maxX, tx + tileCells - 1);
+                            int tMinX = txEnd + 1, tMaxX = tx - 1, tMinY = tyEnd + 1, tMaxY = ty - 1, cnt = 0;
+                            for (int y = ty; y <= tyEnd; y++)
+                            {
+                                for (int x = tx; x <= txEnd; x++)
+                                {
+                                    if (compId[y, x] != curComp) continue;
+                                    cnt++;
+                                    if (x < tMinX) tMinX = x;
+                                    if (x > tMaxX) tMaxX = x;
+                                    if (y < tMinY) tMinY = y;
+                                    if (y > tMaxY) tMaxY = y;
+                                }
+                            }
+                            if (cnt < 3) continue;
+                            int tw = (tMaxX - tMinX + 1) * cellSize;
+                            int th = (tMaxY - tMinY + 1) * cellSize;
+                            if (tw < 24 || th < 18) continue;
+                            result.Add(new Native.RECT
+                            {
+                                Left = originX + tMinX * cellSize,
+                                Top = originY + tMinY * cellSize,
+                                Right = originX + (tMaxX + 1) * cellSize,
+                                Bottom = originY + (tMaxY + 1) * cellSize
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return DeduplicateBoxes(result);
+    }
 }
 
 static class Native
@@ -2044,6 +2306,7 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint gaFlags);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventDelegate proc, uint pid, uint tid, uint flags);
